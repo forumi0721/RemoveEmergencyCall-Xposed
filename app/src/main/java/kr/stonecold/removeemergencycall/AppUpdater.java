@@ -18,6 +18,7 @@ import android.os.Handler;
 import android.os.Looper;
 import android.provider.Settings;
 import android.widget.ProgressBar;
+import android.widget.TextView;
 import android.widget.Toast;
 
 import androidx.core.content.FileProvider;
@@ -338,20 +339,100 @@ public final class AppUpdater {
         return new ReleaseInfo(tagName, versionName, versionCode, notes, htmlUrl, apkUrl, apkApiUrl, apkName, apkSize);
     }
 
+    private static int dp(Activity activity, int value) {
+        return Math.round(value * activity.getResources().getDisplayMetrics().density);
+    }
+
+    private static boolean isDarkMode(Activity activity) {
+        return (activity.getResources().getConfiguration().uiMode
+                & android.content.res.Configuration.UI_MODE_NIGHT_MASK)
+                == android.content.res.Configuration.UI_MODE_NIGHT_YES;
+    }
+
+    private static android.graphics.drawable.GradientDrawable roundedBox(int color, int radiusPx) {
+        android.graphics.drawable.GradientDrawable gd = new android.graphics.drawable.GradientDrawable();
+        gd.setColor(color);
+        gd.setCornerRadius(radiusPx);
+        return gd;
+    }
+
     private static void showUpdateDialog(Activity activity, ReleaseInfo release, String token, boolean finishOnDismiss) {
         if (activity.isFinishing() || activity.isDestroyed()) return;
-        String msg = "새로운 버전이 출시되었습니다.\n업데이트를 진행하시겠습니까?\n\nv"
-                + BuildConfig.VERSION_NAME + " → v" + release.versionName;
-        final boolean[] accepted = {false};
+        boolean dark = isDarkMode(activity);
+        int bgColor = dark ? 0xFF1E1F22 : 0xFFF8F9FF;
+        int titleColor = dark ? 0xFFE3E3E8 : 0xFF1A1C1E;
+        int bodyColor = dark ? 0xFFC4C7C5 : 0xFF444746;
+        int accentColor = dark ? 0xFFA8C7FA : 0xFF0B57D0;
+        int pillBgColor = dark ? 0xFF282A2F : 0xFFE8F0FE;
+        int btnTextColor = dark ? 0xFF062E6F : 0xFFFFFFFF;
 
-        new AlertDialog.Builder(activity)
-                .setTitle(activity.getString(R.string.app_name) + " 업데이트")
-                .setMessage(msg)
-                .setPositiveButton("다운로드 및 설치", (d, w) -> {
-                    accepted[0] = true;
-                    downloadAndInstall(activity, release, token, finishOnDismiss);
-                })
-                .setNegativeButton("나중에", null)
+        android.widget.LinearLayout root = new android.widget.LinearLayout(activity);
+        root.setOrientation(android.widget.LinearLayout.VERTICAL);
+        root.setBackground(roundedBox(bgColor, dp(activity, 28)));
+        root.setPadding(dp(activity, 24), dp(activity, 24), dp(activity, 24), dp(activity, 20));
+
+        TextView titleView = new TextView(activity);
+        titleView.setText(activity.getString(R.string.app_name) + " 업데이트");
+        titleView.setTextSize(20f);
+        titleView.setTypeface(null, android.graphics.Typeface.BOLD);
+        titleView.setTextColor(titleColor);
+        root.addView(titleView);
+
+        TextView msgView = new TextView(activity);
+        msgView.setText("새로운 버전이 출시되었습니다.\n업데이트를 진행하시겠습니까?");
+        msgView.setTextSize(14f);
+        msgView.setTextColor(bodyColor);
+        msgView.setLineSpacing(dp(activity, 3), 1f);
+        android.widget.LinearLayout.LayoutParams msgLp = new android.widget.LinearLayout.LayoutParams(
+                android.view.ViewGroup.LayoutParams.MATCH_PARENT, android.view.ViewGroup.LayoutParams.WRAP_CONTENT);
+        msgLp.topMargin = dp(activity, 12);
+        root.addView(msgView, msgLp);
+
+        TextView verView = new TextView(activity);
+        verView.setText("v" + BuildConfig.VERSION_NAME + "  →  v" + release.versionName);
+        verView.setTextSize(14f);
+        verView.setTypeface(null, android.graphics.Typeface.BOLD);
+        verView.setTextColor(accentColor);
+        verView.setGravity(android.view.Gravity.CENTER);
+        verView.setBackground(roundedBox(pillBgColor, dp(activity, 12)));
+        verView.setPadding(dp(activity, 14), dp(activity, 10), dp(activity, 14), dp(activity, 10));
+        android.widget.LinearLayout.LayoutParams verLp = new android.widget.LinearLayout.LayoutParams(
+                android.view.ViewGroup.LayoutParams.MATCH_PARENT, android.view.ViewGroup.LayoutParams.WRAP_CONTENT);
+        verLp.topMargin = dp(activity, 16);
+        root.addView(verView, verLp);
+
+        android.widget.LinearLayout btnRow = new android.widget.LinearLayout(activity);
+        btnRow.setOrientation(android.widget.LinearLayout.HORIZONTAL);
+        btnRow.setGravity(android.view.Gravity.END);
+        android.widget.LinearLayout.LayoutParams rowLp = new android.widget.LinearLayout.LayoutParams(
+                android.view.ViewGroup.LayoutParams.MATCH_PARENT, android.view.ViewGroup.LayoutParams.WRAP_CONTENT);
+        rowLp.topMargin = dp(activity, 20);
+
+        android.widget.Button laterBtn = new android.widget.Button(activity, null, android.R.attr.borderlessButtonStyle);
+        laterBtn.setText("나중에");
+        laterBtn.setAllCaps(false);
+        laterBtn.setTextSize(14f);
+        laterBtn.setTextColor(accentColor);
+        btnRow.addView(laterBtn);
+
+        android.widget.Button installBtn = new android.widget.Button(activity);
+        installBtn.setText("다운로드 및 설치");
+        installBtn.setAllCaps(false);
+        installBtn.setTextSize(14f);
+        installBtn.setTypeface(null, android.graphics.Typeface.BOLD);
+        installBtn.setTextColor(btnTextColor);
+        installBtn.setBackground(roundedBox(accentColor, dp(activity, 20)));
+        installBtn.setPadding(dp(activity, 18), dp(activity, 8), dp(activity, 18), dp(activity, 8));
+        android.widget.LinearLayout.LayoutParams instLp = new android.widget.LinearLayout.LayoutParams(
+                android.view.ViewGroup.LayoutParams.WRAP_CONTENT, android.view.ViewGroup.LayoutParams.WRAP_CONTENT);
+        instLp.leftMargin = dp(activity, 8);
+        btnRow.addView(installBtn, instLp);
+
+        root.addView(btnRow, rowLp);
+
+        final boolean[] accepted = {false};
+        AlertDialog dialog = new AlertDialog.Builder(activity)
+                .setView(root)
                 .setOnDismissListener(d -> {
                     if (!accepted[0]) {
                         activity.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
@@ -361,17 +442,47 @@ public final class AppUpdater {
                         if (finishOnDismiss) activity.finish();
                     }
                 })
-                .show();
+                .create();
+        laterBtn.setOnClickListener(v -> dialog.dismiss());
+        installBtn.setOnClickListener(v -> {
+            accepted[0] = true;
+            dialog.dismiss();
+            downloadAndInstall(activity, release, token, finishOnDismiss);
+        });
+        if (dialog.getWindow() != null) {
+            dialog.getWindow().setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(android.graphics.Color.TRANSPARENT));
+        }
+        dialog.show();
     }
 
     private static void downloadAndInstall(Activity activity, ReleaseInfo release, String token, boolean finishOnComplete) {
+        boolean dark = isDarkMode(activity);
+        int bgColor = dark ? 0xFF1E1F22 : 0xFFF8F9FF;
+        int titleColor = dark ? 0xFFE3E3E8 : 0xFF1A1C1E;
+        android.widget.LinearLayout progRoot = new android.widget.LinearLayout(activity);
+        progRoot.setOrientation(android.widget.LinearLayout.VERTICAL);
+        progRoot.setBackground(roundedBox(bgColor, dp(activity, 28)));
+        progRoot.setPadding(dp(activity, 24), dp(activity, 24), dp(activity, 24), dp(activity, 24));
+        TextView progTitle = new TextView(activity);
+        progTitle.setText("업데이트 다운로드 중…");
+        progTitle.setTextSize(18f);
+        progTitle.setTypeface(null, android.graphics.Typeface.BOLD);
+        progTitle.setTextColor(titleColor);
+        progRoot.addView(progTitle);
         ProgressBar bar = new ProgressBar(activity, null, android.R.attr.progressBarStyleHorizontal);
         bar.setMax(100);
+        android.widget.LinearLayout.LayoutParams barLp = new android.widget.LinearLayout.LayoutParams(
+                android.view.ViewGroup.LayoutParams.MATCH_PARENT, android.view.ViewGroup.LayoutParams.WRAP_CONTENT);
+        barLp.topMargin = dp(activity, 16);
+        progRoot.addView(bar, barLp);
         AlertDialog progressDialog = new AlertDialog.Builder(activity)
-                .setTitle("업데이트 다운로드 중…")
-                .setView(bar)
+                .setView(progRoot)
                 .setCancelable(false)
-                .show();
+                .create();
+        if (progressDialog.getWindow() != null) {
+            progressDialog.getWindow().setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(android.graphics.Color.TRANSPARENT));
+        }
+        progressDialog.show();
 
         EXECUTOR.execute(() -> {
             try {
