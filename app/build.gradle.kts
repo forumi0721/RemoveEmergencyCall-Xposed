@@ -2,8 +2,9 @@ plugins {
     alias(libs.plugins.android.application)
 }
 
-// Private repositories may provide this file; public repositories work without it.
-val updateToken = rootProject.file("update-token.txt").takeIf { it.isFile }?.readText()?.trim().orEmpty()
+val updateToken = providers.environmentVariable("ANDROID_RELEASE_READ_TOKEN").orElse("").get().trim()
+val releaseRepository = providers.environmentVariable("ANDROID_RELEASE_REPOSITORY").orElse("").get().trim()
+require(releaseRepository.isEmpty() || releaseRepository.matches(Regex("[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+"))) { "Invalid ANDROID_RELEASE_REPOSITORY" }
 val escapedUpdateToken = updateToken.replace("\\", "\\\\").replace("\"", "\\\"")
 
 val appVersion = providers.gradleProperty("appVersion").orElse("1.0.0").get()
@@ -27,6 +28,7 @@ android {
         versionCode = computedVersionCode
         versionName = appVersion
         buildConfigField("String", "GITHUB_TOKEN", "\"$escapedUpdateToken\"")
+        buildConfigField("String", "RELEASE_REPOSITORY", "\"$releaseRepository\"")
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
     signingConfigs {

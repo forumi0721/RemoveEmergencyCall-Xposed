@@ -33,9 +33,33 @@ jobs:
       - uses: android-actions/setup-android@v4
       - uses: gradle/actions/wrapper-validation@v6
       - uses: gradle/actions/setup-gradle@v6
+        with:
+          cache-disabled: ${{ secrets.ANDROID_RELEASE_PUBLISH_TOKEN != '' || vars.ANDROID_RELEASE_REPOSITORY != '' }}
       - name: Build debug APK
-        run: ./gradlew --no-daemon :app:assembleDebug :app:lintDebug
+        id: debug-build
+        env:
+          ANDROID_RELEASE_READ_TOKEN: ${{ secrets.ANDROID_RELEASE_READ_TOKEN }}
+          PUBLISH_TOKEN: ${{ secrets.ANDROID_RELEASE_PUBLISH_TOKEN }}
+          RELEASE_REPOSITORY: ${{ vars.ANDROID_RELEASE_REPOSITORY }}
+        shell: bash
+        run: |
+          if [[ -n "$PUBLISH_TOKEN" || -n "$RELEASE_REPOSITORY" ]]; then
+            echo "private=true" >> "$GITHUB_OUTPUT"
+            if [[ -n "$PUBLISH_TOKEN" ]]; then
+              : "${RELEASE_REPOSITORY:?Set the ANDROID_RELEASE_REPOSITORY Actions variable}"
+              : "${ANDROID_RELEASE_READ_TOKEN:?Set the ANDROID_RELEASE_READ_TOKEN Actions secret}"
+              export ANDROID_RELEASE_REPOSITORY="$RELEASE_REPOSITORY"
+            else
+              unset ANDROID_RELEASE_READ_TOKEN
+            fi
+          else
+            unset ANDROID_RELEASE_READ_TOKEN
+            echo "private=false" >> "$GITHUB_OUTPUT"
+          fi
+          unset PUBLISH_TOKEN
+          ./gradlew --no-daemon :app:assembleDebug :app:lintDebug
       - uses: actions/upload-artifact@v7
+        if: steps.debug-build.outputs.private == 'false'
         with:
           name: ${{ github.event.repository.name }}-debug-${{ github.sha }}
           path: app/build/outputs/apk/debug/app-debug.apk
@@ -45,6 +69,8 @@ jobs:
   build-release:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v7
         with:
@@ -56,6 +82,8 @@ jobs:
       - uses: android-actions/setup-android@v4
       - uses: gradle/actions/wrapper-validation@v6
       - uses: gradle/actions/setup-gradle@v6
+        with:
+          cache-disabled: ${{ secrets.ANDROID_RELEASE_PUBLISH_TOKEN != '' || vars.ANDROID_RELEASE_REPOSITORY != '' }}
       - name: Validate release tag
         id: version
         env:
@@ -108,7 +136,21 @@ jobs:
       - name: Build signed release APK
         env:
           APP_VERSION: ${{ steps.version.outputs.app_version }}
-        run: ./gradlew --no-daemon :app:assembleRelease -PappVersion="$APP_VERSION"
+          ANDROID_RELEASE_READ_TOKEN: ${{ secrets.ANDROID_RELEASE_READ_TOKEN }}
+          PUBLISH_TOKEN: ${{ secrets.ANDROID_RELEASE_PUBLISH_TOKEN }}
+          RELEASE_REPOSITORY: ${{ vars.ANDROID_RELEASE_REPOSITORY }}
+        shell: bash
+        run: |
+          if [[ -n "$PUBLISH_TOKEN" || -n "$RELEASE_REPOSITORY" ]]; then
+            : "${PUBLISH_TOKEN:?Set the ANDROID_RELEASE_PUBLISH_TOKEN Actions secret}"
+            : "${RELEASE_REPOSITORY:?Set the ANDROID_RELEASE_REPOSITORY Actions variable}"
+            : "${ANDROID_RELEASE_READ_TOKEN:?Set the ANDROID_RELEASE_READ_TOKEN Actions secret}"
+            export ANDROID_RELEASE_REPOSITORY="$RELEASE_REPOSITORY"
+          else
+            unset ANDROID_RELEASE_READ_TOKEN
+          fi
+          unset PUBLISH_TOKEN
+          ./gradlew --no-daemon :app:assembleRelease -PappVersion="$APP_VERSION"
       - name: Prepare release asset
         env:
           APP_NAME: ${{ github.event.repository.name }}
@@ -116,28 +158,47 @@ jobs:
         run: |
           mkdir -p dist
           cp app/build/outputs/apk/release/app-release.apk "dist/${APP_NAME}-${RELEASE_TAG}.apk"
-      - uses: actions/upload-artifact@v7
+      - name: Select release destination
+        id: destination
+        env:
+          PUBLISH_TOKEN: ${{ secrets.ANDROID_RELEASE_PUBLISH_TOKEN }}
+          RELEASE_REPOSITORY: ${{ vars.ANDROID_RELEASE_REPOSITORY }}
+          SOURCE_REPOSITORY: ${{ github.repository }}
+          APP_NAME: ${{ github.event.repository.name }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        shell: bash
+        run: |
+          if [[ -n "$PUBLISH_TOKEN" ]]; then
+            : "${RELEASE_REPOSITORY:?Set the ANDROID_RELEASE_REPOSITORY Actions variable}"
+            echo "repository=$RELEASE_REPOSITORY" >> "$GITHUB_OUTPUT"
+            echo "tag=$APP_NAME/$RELEASE_TAG" >> "$GITHUB_OUTPUT"
+            echo "private=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "repository=$SOURCE_REPOSITORY" >> "$GITHUB_OUTPUT"
+            echo "tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
+            echo "private=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Publish to distribution repository
+        if: steps.destination.outputs.private == 'true'
+        uses: softprops/action-gh-release@v3
         with:
-          name: release-apk
-          path: dist/*.apk
-          if-no-files-found: error
-          retention-days: 1
-
-  publish-release:
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
-    needs: build-release
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@v7
+          repository: ${{ steps.destination.outputs.repository }}
+          token: ${{ secrets.ANDROID_RELEASE_PUBLISH_TOKEN }}
+          tag_name: ${{ steps.destination.outputs.tag }}
+          name: ${{ github.event.repository.name }} ${{ github.ref_name }}
+          files: dist/*.apk
+          fail_on_unmatched_files: true
+      - name: Publish release announcement to source repository
+        if: steps.destination.outputs.private == 'true'
+        uses: softprops/action-gh-release@v3
         with:
-          fetch-depth: 0
-      - uses: actions/download-artifact@v8
-        with:
-          name: release-apk
-          path: dist
-      - uses: softprops/action-gh-release@v3
+          token: ${{ github.token }}
+          name: ${{ github.ref_name }}
+          body: "APK 다운로드: https://github.com/${{ steps.destination.outputs.repository }}/releases/tag/${{ steps.destination.outputs.tag }}"
+          generate_release_notes: true
+      - name: Publish to source repository
+        if: steps.destination.outputs.private == 'false'
+        uses: softprops/action-gh-release@v3
         with:
           token: ${{ github.token }}
           name: ${{ github.ref_name }}

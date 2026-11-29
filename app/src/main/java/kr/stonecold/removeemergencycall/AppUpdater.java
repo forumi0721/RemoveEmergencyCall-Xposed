@@ -130,30 +130,52 @@ public final class AppUpdater {
     }
 
     private static ReleaseInfo fetchLatestRelease(String token) throws Exception {
-        HttpURLConnection conn = (HttpURLConnection) new URL("https://api.github.com/repos/" + DEFAULT_GITHUB_REPO + "/releases/latest").openConnection();
-        conn.setRequestMethod("GET");
-        conn.setConnectTimeout(15_000);
-        conn.setReadTimeout(30_000);
-        conn.setRequestProperty("Accept", "application/vnd.github+json");
-        conn.setRequestProperty("User-Agent", BuildConfig.APPLICATION_ID + "/" + BuildConfig.VERSION_NAME);
-        if (token != null && !token.isEmpty()) {
-            conn.setRequestProperty("Authorization", "Bearer " + token);
-        }
-        try {
-            int code = conn.getResponseCode();
-            if (code == 404) return null;
-            if (code < 200 || code >= 300) throw new IllegalStateException("HTTP " + code);
+        boolean shared = !BuildConfig.RELEASE_REPOSITORY.isEmpty();
+        String repository = shared ? BuildConfig.RELEASE_REPOSITORY : DEFAULT_GITHUB_REPO;
+        String prefix = shared ? DEFAULT_GITHUB_REPO.substring(DEFAULT_GITHUB_REPO.indexOf('/') + 1) + "/" : "";
+        ReleaseInfo latest = null;
+        int page = 1;
+        int count;
+        do {
+            String endpoint = shared ? "releases?per_page=100&page=" + page : "releases/latest";
+            HttpURLConnection conn = (HttpURLConnection) new URL("https://api.github.com/repos/" + repository + "/" + endpoint).openConnection();
+            conn.setRequestMethod("GET");
+            conn.setConnectTimeout(15_000);
+            conn.setReadTimeout(30_000);
+            conn.setRequestProperty("Accept", "application/vnd.github+json");
+            conn.setRequestProperty("User-Agent", BuildConfig.APPLICATION_ID + "/" + BuildConfig.VERSION_NAME);
+            if (token != null && !token.isEmpty()) conn.setRequestProperty("Authorization", "Bearer " + token);
             StringBuilder sb = new StringBuilder();
-            try (BufferedReader reader = new BufferedReader(new InputStreamReader(conn.getInputStream()))) {
-                String line;
-                while ((line = reader.readLine()) != null) sb.append(line);
+            try {
+                int code = conn.getResponseCode();
+                if (code == 404) return null;
+                if (code < 200 || code >= 300) throw new IllegalStateException("HTTP " + code);
+                try (BufferedReader reader = new BufferedReader(new InputStreamReader(conn.getInputStream()))) {
+                    String line;
+                    while ((line = reader.readLine()) != null) sb.append(line);
+                }
+            } finally {
+                conn.disconnect();
             }
-            JSONObject obj = new JSONObject(sb.toString());
+            JSONArray items = shared ? new JSONArray(sb.toString()) : new JSONArray().put(new JSONObject(sb.toString()));
+            count = items.length();
+            for (int i = 0; i < count; i++) {
+                ReleaseInfo candidate = parseRelease(items.getJSONObject(i), prefix);
+                if (candidate != null && candidate.apkDownloadUrl != null && (latest == null || candidate.versionCode > latest.versionCode)) latest = candidate;
+            }
+            page++;
+        } while (shared && count == 100);
+        return latest;
+    }
+
+    private static ReleaseInfo parseRelease(JSONObject obj, String prefix) {
             if (obj.optBoolean("draft", false) || obj.optBoolean("prerelease", false)) return null;
             String tagName = obj.optString("tag_name", "").trim();
-            Integer versionCode = parseVersionCode(tagName);
+            if (!tagName.startsWith(prefix)) return null;
+            String versionTag = tagName.substring(prefix.length());
+            Integer versionCode = parseVersionCode(versionTag);
             if (versionCode == null) return null;
-            String versionName = tagName.toLowerCase(Locale.US).startsWith("v") ? tagName.substring(1) : tagName;
+            String versionName = versionTag.toLowerCase(Locale.US).startsWith("v") ? versionTag.substring(1) : versionTag;
             String notes = obj.optString("body", "").trim();
             String htmlUrl = obj.optString("html_url", "").trim();
             String apkUrl = null;
@@ -179,9 +201,6 @@ public final class AppUpdater {
                 }
             }
             return new ReleaseInfo(tagName, versionName, versionCode, notes, htmlUrl, apkUrl, apkApiUrl, apkName, apkSize);
-        } finally {
-            conn.disconnect();
-        }
     }
 
     private static void showUpdateDialog(Activity activity, ReleaseInfo release, String token) {
