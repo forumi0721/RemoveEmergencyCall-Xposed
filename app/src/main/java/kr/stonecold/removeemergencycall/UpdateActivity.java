@@ -4,15 +4,15 @@ import android.app.Activity;
 import android.os.Bundle;
 
 public final class UpdateActivity extends Activity {
-    @Override protected void onCreate(Bundle state) {
+    @Override
+    protected void onCreate(Bundle state) {
         super.onCreate(state);
-        android.widget.Button button = new android.widget.Button(this);
-        button.setText("업데이트 확인");
-        button.setOnClickListener(v -> AppUpdater.showUpdateSettingsDialog(this));
-        setContentView(button);
-        AppUpdater.checkAndPrompt(this, false);
+        boolean autoPrompt = getIntent() != null && getIntent().getBooleanExtra("auto_prompt", false);
+        AppUpdater.checkAndPrompt(this, !autoPrompt, true);
     }
-    @Override protected void onResume() {
+
+    @Override
+    protected void onResume() {
         super.onResume();
         AppUpdater.onResume(this);
     }

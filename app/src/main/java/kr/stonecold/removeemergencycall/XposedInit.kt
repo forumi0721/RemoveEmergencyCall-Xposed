@@ -20,6 +20,7 @@ class XposedInit : XposedModule() {
 
     override fun onPackageReady(param: PackageReadyParam) {
         XposedUtil.attach(this)
+        AppUpdater.installXposedHook(this, param)
 
         XposedUtil.xposedInfo(TAG, "Package ready: ${param.packageName}")
 

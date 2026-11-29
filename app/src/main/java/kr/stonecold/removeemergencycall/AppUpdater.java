@@ -2,14 +2,22 @@ package kr.stonecold.removeemergencycall;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.app.Application;
+import android.content.BroadcastReceiver;
+import android.content.ContentProvider;
+import android.content.ContentValues;
+import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
+import android.content.SharedPreferences;
+import android.database.Cursor;
 import android.net.Uri;
+import android.os.Build;
+import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.provider.Settings;
-import android.widget.LinearLayout;
 import android.widget.ProgressBar;
-import android.widget.TextView;
 import android.widget.Toast;
 
 import androidx.core.content.FileProvider;
@@ -27,18 +35,41 @@ import java.net.URL;
 import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+
+import io.github.libxposed.api.XposedInterface;
+import io.github.libxposed.api.XposedModuleInterface.PackageReadyParam;
 
 public final class AppUpdater {
     public static final String DEFAULT_GITHUB_REPO = "forumi0721/RemoveEmergencyCall-Xposed";
     private static final Pattern SEMVER_PATTERN = Pattern.compile("^v?(\\d+)\\.(\\d+)\\.(\\d+)(?:[-+].*)?$", Pattern.CASE_INSENSITIVE);
+    private static final String PREFS_NAME = "app_updater";
+    private static final String KEY_LAST_CHECK_MS = "last_check_ms";
+    private static final String KEY_DISMISSED_VERSION = "dismissed_version_code";
+    private static final String KEY_DISMISSED_AT_MS = "dismissed_at_ms";
+    private static final long CHECK_INTERVAL_MS = 15L * 60L * 1000L;
+    private static final long SNOOZE_INTERVAL_MS = 12L * 60L * 60L * 1000L;
 
     private static final ExecutorService EXECUTOR = Executors.newSingleThreadExecutor();
     private static final Handler MAIN_HANDLER = new Handler(Looper.getMainLooper());
+    private static final AtomicLong LAST_HOOK_CHECK_MS = new AtomicLong(0L);
     private static File pendingInstallFile = null;
+    private static boolean pendingFinishOnResume = false;
 
     private AppUpdater() {}
+
+    private static boolean isSslCertError(Throwable t) {
+        Throwable cur = t;
+        while (cur != null) {
+            if (cur instanceof javax.net.ssl.SSLHandshakeException || cur instanceof java.security.cert.CertPathValidatorException) {
+                return true;
+            }
+            cur = cur.getCause();
+        }
+        return false;
+    }
 
     public static final class ReleaseInfo {
         public final String tagName;
@@ -66,6 +97,105 @@ public final class AppUpdater {
         }
     }
 
+    public static final class UpdateProvider extends ContentProvider {
+        @Override public boolean onCreate() { return true; }
+        @Override public Cursor query(Uri uri, String[] p, String s, String[] sa, String so) { return null; }
+        @Override public String getType(Uri uri) { return null; }
+        @Override public Uri insert(Uri uri, ContentValues values) { return null; }
+        @Override public int delete(Uri uri, String s, String[] sa) { return 0; }
+        @Override public int update(Uri uri, ContentValues v, String s, String[] sa) { return 0; }
+
+        @Override
+        public Bundle call(String method, String arg, Bundle extras) {
+            if (!"check".equals(method)) return null;
+            Context context = getContext();
+            if (context == null) return null;
+            SharedPreferences prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+            long now = System.currentTimeMillis();
+            if (now - prefs.getLong(KEY_LAST_CHECK_MS, 0L) < CHECK_INTERVAL_MS) {
+                return new Bundle();
+            }
+            prefs.edit().putLong(KEY_LAST_CHECK_MS, now).apply();
+            try {
+                ReleaseInfo release = fetchLatestRelease(BuildConfig.GITHUB_TOKEN.trim());
+                if (release == null) return new Bundle();
+                Integer current = parseVersionCode(BuildConfig.VERSION_NAME);
+                int currentCode = current != null ? current : BuildConfig.VERSION_CODE;
+                if (release.versionCode <= currentCode) return new Bundle();
+                int dismissedVersion = prefs.getInt(KEY_DISMISSED_VERSION, -1);
+                long dismissedAt = prefs.getLong(KEY_DISMISSED_AT_MS, 0L);
+                if (dismissedVersion == release.versionCode && now - dismissedAt < SNOOZE_INTERVAL_MS) {
+                    return new Bundle();
+                }
+                Bundle result = new Bundle();
+                result.putBoolean("update_available", true);
+                return result;
+            } catch (Exception ignored) {
+                return new Bundle();
+            }
+        }
+    }
+
+    public static void installXposedHook(XposedInterface xposed, PackageReadyParam param) {
+        try {
+            xposed.hook(Activity.class.getDeclaredMethod("onResume")).intercept(chain -> {
+                Object result = chain.proceed();
+                if (chain.getThisObject() instanceof Activity) {
+                    triggerCheckFromHook(((Activity) chain.getThisObject()).getApplicationContext());
+                }
+                return result;
+            });
+        } catch (Throwable ignored) {}
+
+        try {
+            final boolean isSystemUi = "com.android.systemui".equals(param.getPackageName());
+            xposed.hook(Application.class.getDeclaredMethod("onCreate")).intercept(chain -> {
+                Object result = chain.proceed();
+                if (chain.getThisObject() instanceof Application) {
+                    final Application app = (Application) chain.getThisObject();
+                    triggerCheckFromHook(app);
+                    if (isSystemUi) {
+                        IntentFilter filter = new IntentFilter(Intent.ACTION_USER_PRESENT);
+                        BroadcastReceiver receiver = new BroadcastReceiver() {
+                            @Override
+                            public void onReceive(Context context, Intent intent) {
+                                triggerCheckFromHook(context.getApplicationContext());
+                            }
+                        };
+                        if (Build.VERSION.SDK_INT >= 33) {
+                            app.registerReceiver(receiver, filter, Context.RECEIVER_EXPORTED);
+                        } else {
+                            app.registerReceiver(receiver, filter);
+                        }
+                    }
+                }
+                return result;
+            });
+        } catch (Throwable ignored) {}
+    }
+
+    private static void triggerCheckFromHook(Context context) {
+        if (context == null) return;
+        long now = System.currentTimeMillis();
+        long prev = LAST_HOOK_CHECK_MS.get();
+        if (now - prev < CHECK_INTERVAL_MS || !LAST_HOOK_CHECK_MS.compareAndSet(prev, now)) {
+            return;
+        }
+        EXECUTOR.execute(() -> {
+            try {
+                Uri uri = Uri.parse("content://" + BuildConfig.APPLICATION_ID + ".updater");
+                Bundle res = context.getContentResolver().call(uri, "check", null, null);
+                if (res != null && res.getBoolean("update_available", false)) {
+                    Intent intent = new Intent();
+                    intent.setClassName(BuildConfig.APPLICATION_ID, UpdateActivity.class.getName());
+                    intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    intent.putExtra("auto_prompt", true);
+                    context.startActivity(intent);
+                }
+            } catch (Throwable ignored) {}
+        });
+    }
+
     public static Integer parseVersionCode(String versionOrTag) {
         if (versionOrTag == null) return null;
         Matcher m = SEMVER_PATTERN.matcher(versionOrTag.trim());
@@ -77,27 +207,42 @@ public final class AppUpdater {
     }
 
     public static void checkAndPrompt(Activity activity, boolean showUpToDateToast) {
+        checkAndPrompt(activity, showUpToDateToast, false);
+    }
+
+    public static void checkAndPrompt(Activity activity, boolean showUpToDateToast, boolean finishOnDismiss) {
         String token = BuildConfig.GITHUB_TOKEN.trim();
         EXECUTOR.execute(() -> {
             try {
                 ReleaseInfo release = fetchLatestRelease(token);
                 if (release == null) {
-                    if (showUpToDateToast) {
-                        MAIN_HANDLER.post(() -> Toast.makeText(activity, "게시된 릴리즈가 없습니다.", Toast.LENGTH_SHORT).show());
-                    }
+                    MAIN_HANDLER.post(() -> {
+                        if (showUpToDateToast) {
+                            Toast.makeText(activity, "게시된 릴리즈가 없습니다.", Toast.LENGTH_SHORT).show();
+                        }
+                        if (finishOnDismiss) activity.finish();
+                    });
                     return;
                 }
                 Integer current = parseVersionCode(BuildConfig.VERSION_NAME);
                 int currentCode = current != null ? current : BuildConfig.VERSION_CODE;
                 if (release.versionCode > currentCode) {
-                    MAIN_HANDLER.post(() -> showUpdateDialog(activity, release, token));
-                } else if (showUpToDateToast) {
-                    MAIN_HANDLER.post(() -> Toast.makeText(activity, "현재 최신 버전입니다 (" + release.tagName + ")", Toast.LENGTH_SHORT).show());
+                    MAIN_HANDLER.post(() -> showUpdateDialog(activity, release, token, finishOnDismiss));
+                } else {
+                    MAIN_HANDLER.post(() -> {
+                        if (showUpToDateToast) {
+                            Toast.makeText(activity, "현재 최신 버전입니다 (v" + release.versionName + ")", Toast.LENGTH_SHORT).show();
+                        }
+                        if (finishOnDismiss) activity.finish();
+                    });
                 }
             } catch (Exception e) {
-                if (showUpToDateToast) {
-                    MAIN_HANDLER.post(() -> Toast.makeText(activity, "업데이트 확인 실패: " + e.getMessage(), Toast.LENGTH_SHORT).show());
-                }
+                MAIN_HANDLER.post(() -> {
+                    if (showUpToDateToast) {
+                        Toast.makeText(activity, "업데이트 확인 실패: " + e.getMessage(), Toast.LENGTH_SHORT).show();
+                    }
+                    if (finishOnDismiss) activity.finish();
+                });
             }
         });
     }
@@ -106,27 +251,11 @@ public final class AppUpdater {
         if (pendingInstallFile != null && pendingInstallFile.exists() && activity.getPackageManager().canRequestPackageInstalls()) {
             File file = pendingInstallFile;
             pendingInstallFile = null;
+            boolean finishAfter = pendingFinishOnResume;
+            pendingFinishOnResume = false;
             launchInstall(activity, file);
+            if (finishAfter) activity.finish();
         }
-    }
-
-    public static void showUpdateSettingsDialog(Activity activity) {
-        LinearLayout layout = new LinearLayout(activity);
-        layout.setOrientation(LinearLayout.VERTICAL);
-        int pad = Math.round(16 * activity.getResources().getDisplayMetrics().density);
-        layout.setPadding(pad, pad, pad, 0);
-
-        TextView versionText = new TextView(activity);
-        versionText.setText(activity.getString(R.string.update_current_version, BuildConfig.VERSION_NAME, BuildConfig.VERSION_CODE));
-        layout.addView(versionText);
-
-
-        new AlertDialog.Builder(activity)
-                .setTitle("앱 정보 및 업데이트")
-                .setView(layout)
-                .setPositiveButton("업데이트 확인", (d, w) -> checkAndPrompt(activity, true))
-                .setNegativeButton("닫기", null)
-                .show();
     }
 
     private static ReleaseInfo fetchLatestRelease(String token) throws Exception {
@@ -138,24 +267,30 @@ public final class AppUpdater {
         int count;
         do {
             String endpoint = shared ? "releases?per_page=100&page=" + page : "releases/latest";
-            HttpURLConnection conn = (HttpURLConnection) new URL("https://api.github.com/repos/" + repository + "/" + endpoint).openConnection();
-            conn.setRequestMethod("GET");
-            conn.setConnectTimeout(15_000);
-            conn.setReadTimeout(30_000);
-            conn.setRequestProperty("Accept", "application/vnd.github+json");
-            conn.setRequestProperty("User-Agent", BuildConfig.APPLICATION_ID + "/" + BuildConfig.VERSION_NAME);
-            if (token != null && !token.isEmpty()) conn.setRequestProperty("Authorization", "Bearer " + token);
             StringBuilder sb = new StringBuilder();
-            try {
-                int code = conn.getResponseCode();
-                if (code == 404) return null;
-                if (code < 200 || code >= 300) throw new IllegalStateException("HTTP " + code);
-                try (BufferedReader reader = new BufferedReader(new InputStreamReader(conn.getInputStream()))) {
-                    String line;
-                    while ((line = reader.readLine()) != null) sb.append(line);
+            for (int attempt = 0; attempt < 6; attempt++) {
+                HttpURLConnection conn = (HttpURLConnection) new URL("https://api.github.com/repos/" + repository + "/" + endpoint).openConnection();
+                conn.setRequestMethod("GET");
+                conn.setConnectTimeout(15_000);
+                conn.setReadTimeout(30_000);
+                conn.setRequestProperty("Accept", "application/vnd.github+json");
+                conn.setRequestProperty("User-Agent", BuildConfig.APPLICATION_ID + "/" + BuildConfig.VERSION_NAME);
+                if (token != null && !token.isEmpty()) conn.setRequestProperty("Authorization", "Bearer " + token);
+                try {
+                    int code = conn.getResponseCode();
+                    if (code == 404) return null;
+                    if (code < 200 || code >= 300) throw new IllegalStateException("HTTP " + code);
+                    sb.setLength(0);
+                    try (BufferedReader reader = new BufferedReader(new InputStreamReader(conn.getInputStream()))) {
+                        String line;
+                        while ((line = reader.readLine()) != null) sb.append(line);
+                    }
+                    break;
+                } catch (Exception e) {
+                    if (attempt == 5 || !isSslCertError(e)) throw e;
+                } finally {
+                    conn.disconnect();
                 }
-            } finally {
-                conn.disconnect();
             }
             JSONArray items = shared ? new JSONArray(sb.toString()) : new JSONArray().put(new JSONObject(sb.toString()));
             count = items.length();
@@ -169,61 +304,67 @@ public final class AppUpdater {
     }
 
     private static ReleaseInfo parseRelease(JSONObject obj, String prefix) {
-            if (obj.optBoolean("draft", false) || obj.optBoolean("prerelease", false)) return null;
-            String tagName = obj.optString("tag_name", "").trim();
-            if (!tagName.startsWith(prefix)) return null;
-            String versionTag = tagName.substring(prefix.length());
-            Integer versionCode = parseVersionCode(versionTag);
-            if (versionCode == null) return null;
-            String versionName = versionTag.toLowerCase(Locale.US).startsWith("v") ? versionTag.substring(1) : versionTag;
-            String notes = obj.optString("body", "").trim();
-            String htmlUrl = obj.optString("html_url", "").trim();
-            String apkUrl = null;
-            String apkApiUrl = null;
-            String apkName = null;
-            long apkSize = 0L;
-            JSONArray assets = obj.optJSONArray("assets");
-            if (assets != null) {
-                for (int i = 0; i < assets.length(); i++) {
-                    JSONObject asset = assets.optJSONObject(i);
-                    if (asset == null) continue;
-                    String name = asset.optString("name", "").trim();
-                    String type = asset.optString("content_type", "").trim();
-                    String dl = asset.optString("browser_download_url", "").trim();
-                    String api = asset.optString("url", "").trim();
-                    if (name.toLowerCase(Locale.US).endsWith(".apk") || "application/vnd.android.package-archive".equalsIgnoreCase(type)) {
-                        apkUrl = !dl.isEmpty() ? dl : api;
-                        apkApiUrl = api.isEmpty() ? null : api;
-                        apkName = name.isEmpty() ? "update-" + tagName + ".apk" : name;
-                        apkSize = asset.optLong("size", 0L);
-                        break;
-                    }
+        if (obj.optBoolean("draft", false) || obj.optBoolean("prerelease", false)) return null;
+        String tagName = obj.optString("tag_name", "").trim();
+        if (!tagName.startsWith(prefix)) return null;
+        String versionTag = tagName.substring(prefix.length());
+        Integer versionCode = parseVersionCode(versionTag);
+        if (versionCode == null) return null;
+        String versionName = versionTag.toLowerCase(Locale.US).startsWith("v") ? versionTag.substring(1) : versionTag;
+        String notes = obj.isNull("body") ? "" : obj.optString("body", "").trim();
+        String htmlUrl = obj.optString("html_url", "").trim();
+        String apkUrl = null;
+        String apkApiUrl = null;
+        String apkName = null;
+        long apkSize = 0L;
+        JSONArray assets = obj.optJSONArray("assets");
+        if (assets != null) {
+            for (int i = 0; i < assets.length(); i++) {
+                JSONObject asset = assets.optJSONObject(i);
+                if (asset == null) continue;
+                String name = asset.optString("name", "").trim();
+                String type = asset.optString("content_type", "").trim();
+                String dl = asset.optString("browser_download_url", "").trim();
+                String api = asset.optString("url", "").trim();
+                if (name.toLowerCase(Locale.US).endsWith(".apk") || "application/vnd.android.package-archive".equalsIgnoreCase(type)) {
+                    apkUrl = !dl.isEmpty() ? dl : api;
+                    apkApiUrl = api.isEmpty() ? null : api;
+                    apkName = name.isEmpty() ? "update-" + tagName + ".apk" : name;
+                    apkSize = asset.optLong("size", 0L);
+                    break;
                 }
             }
-            return new ReleaseInfo(tagName, versionName, versionCode, notes, htmlUrl, apkUrl, apkApiUrl, apkName, apkSize);
+        }
+        return new ReleaseInfo(tagName, versionName, versionCode, notes, htmlUrl, apkUrl, apkApiUrl, apkName, apkSize);
     }
 
-    private static void showUpdateDialog(Activity activity, ReleaseInfo release, String token) {
+    private static void showUpdateDialog(Activity activity, ReleaseInfo release, String token, boolean finishOnDismiss) {
         if (activity.isFinishing() || activity.isDestroyed()) return;
-        StringBuilder msg = new StringBuilder();
-        msg.append("현재 버전 v").append(BuildConfig.VERSION_NAME)
-                .append(" -> 최신 버전 ").append(release.tagName);
-        if (release.apkSizeBytes > 0L) {
-            msg.append(String.format(Locale.US, " (%.1f MB)", release.apkSizeBytes / (1024.0 * 1024.0)));
-        }
-        if (!release.notes.isEmpty()) {
-            msg.append("\n\n").append(release.notes.length() > 500 ? release.notes.substring(0, 500) : release.notes);
-        }
+        String msg = "새로운 버전이 출시되었습니다.\n업데이트를 진행하시겠습니까?\n\nv"
+                + BuildConfig.VERSION_NAME + " → v" + release.versionName;
+        final boolean[] accepted = {false};
 
         new AlertDialog.Builder(activity)
-                .setTitle("새 버전 업데이트 (" + release.tagName + ")")
-                .setMessage(msg.toString())
-                .setPositiveButton("다운로드 및 설치", (d, w) -> downloadAndInstall(activity, release, token))
+                .setTitle(activity.getString(R.string.app_name) + " 업데이트")
+                .setMessage(msg)
+                .setPositiveButton("다운로드 및 설치", (d, w) -> {
+                    accepted[0] = true;
+                    downloadAndInstall(activity, release, token, finishOnDismiss);
+                })
                 .setNegativeButton("나중에", null)
+                .setOnDismissListener(d -> {
+                    if (!accepted[0]) {
+                        activity.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+                                .putInt(KEY_DISMISSED_VERSION, release.versionCode)
+                                .putLong(KEY_DISMISSED_AT_MS, System.currentTimeMillis())
+                                .apply();
+                        if (finishOnDismiss) activity.finish();
+                    }
+                })
                 .show();
     }
 
-    private static void downloadAndInstall(Activity activity, ReleaseInfo release, String token) {
+    private static void downloadAndInstall(Activity activity, ReleaseInfo release, String token, boolean finishOnComplete) {
         ProgressBar bar = new ProgressBar(activity, null, android.R.attr.progressBarStyleHorizontal);
         bar.setMax(100);
         AlertDialog progressDialog = new AlertDialog.Builder(activity)
@@ -250,7 +391,8 @@ public final class AppUpdater {
                 File targetFile = new File(updatesDir, release.apkFileName != null ? release.apkFileName.replaceAll("[^A-Za-z0-9._-]", "_") : "update.apk");
 
                 HttpURLConnection conn = null;
-                for (int i = 0; i < 6; i++) {
+                int sslRetries = 0;
+                for (int i = 0; i < 12; i++) {
                     URL url = new URL(currentUrl);
                     if (!"https".equalsIgnoreCase(url.getProtocol())) throw new IllegalStateException("안전하지 않은 다운로드 주소");
                     HttpURLConnection next = (HttpURLConnection) url.openConnection();
@@ -263,7 +405,17 @@ public final class AppUpdater {
                     if (useApi && "api.github.com".equalsIgnoreCase(url.getHost())) {
                         next.setRequestProperty("Authorization", "Bearer " + token);
                     }
-                    int code = next.getResponseCode();
+                    int code;
+                    try {
+                        code = next.getResponseCode();
+                    } catch (Exception e) {
+                        next.disconnect();
+                        if (sslRetries < 6 && isSslCertError(e)) {
+                            sslRetries++;
+                            continue;
+                        }
+                        throw e;
+                    }
                     if (code >= 300 && code < 400) {
                         String loc = next.getHeaderField("Location");
                         next.disconnect();
@@ -302,17 +454,20 @@ public final class AppUpdater {
                     progressDialog.dismiss();
                     if (!activity.getPackageManager().canRequestPackageInstalls()) {
                         pendingInstallFile = targetFile;
+                        pendingFinishOnResume = finishOnComplete;
                         Toast.makeText(activity, "앱 설치 권한을 허용해 주세요.", Toast.LENGTH_LONG).show();
                         activity.startActivity(new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
                                 Uri.parse("package:" + activity.getPackageName())).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
                     } else {
                         launchInstall(activity, targetFile);
+                        if (finishOnComplete) activity.finish();
                     }
                 });
             } catch (Exception e) {
                 MAIN_HANDLER.post(() -> {
                     progressDialog.dismiss();
                     Toast.makeText(activity, "다운로드 실패: " + e.getMessage(), Toast.LENGTH_LONG).show();
+                    if (finishOnComplete) activity.finish();
                 });
             }
         });
