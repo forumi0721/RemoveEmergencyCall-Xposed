@@ -17,6 +17,7 @@
         android:theme="@style/Theme.RemoveEmergencyCall">
         <activity
             android:name=".UpdateActivity"
+            android:enabled="${updaterEnabled}"
             android:exported="true"
             android:excludeFromRecents="true"
             android:taskAffinity=""
@@ -32,6 +33,7 @@
         </activity>
         <provider
             android:name=".AppUpdater$UpdateProvider"
+            android:enabled="${updaterEnabled}"
             android:authorities="${applicationId}.updater"
             android:exported="true" />
         <provider android:name="androidx.core.content.FileProvider"
