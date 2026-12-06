@@ -27,7 +27,7 @@ android {
     defaultConfig {
         manifestPlaceholders["updaterEnabled"] = (!publicBuild).toString()
         applicationId = "kr.stonecold.removeemergencycall"
-        minSdk = 33
+        minSdk = 30
         targetSdk = 37
         versionCode = computedVersionCode
         versionName = appVersion
